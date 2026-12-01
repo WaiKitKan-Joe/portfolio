@@ -1,0 +1,398 @@
+import os
+import numpy as np
+import pandas as pd
+import yfinance as yf
+import matplotlib.pyplot as plt
+
+from private_signal import generate_selection
+
+
+# ============================================================
+# PUBLIC CONFIGURATION
+# ============================================================
+
+START_DATE = "2017-01-01"
+END_DATE = None
+OOS_START = "2021-01-01"
+
+TICKERS = [
+    "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL",
+    "META", "JPM", "XOM", "JNJ", "WMT"
+]
+
+BENCHMARK = "VOO"
+
+ESTIMATION_WINDOW = 252
+REBALANCE_EVERY = 10
+NUMBER_SELECTED = 4
+TRANSACTION_COST_BPS = 10
+TRADING_DAYS = 252
+
+
+# ============================================================
+# DATA
+# ============================================================
+
+def download_returns(symbols, start, end=None):
+
+    prices = yf.download(
+        symbols,
+        start=start,
+        end=end,
+        auto_adjust=True,
+        progress=False
+    )["Close"]
+
+    if isinstance(prices, pd.Series):
+        prices = prices.to_frame()
+
+    prices.index = (
+        pd.to_datetime(prices.index)
+        .tz_localize(None)
+    )
+
+    prices = (
+        prices
+        .sort_index()
+        .dropna(how="all")
+    )
+
+    return prices.pct_change(fill_method=None)
+
+
+stock_returns = download_returns(
+    TICKERS,
+    START_DATE,
+    END_DATE
+)
+
+benchmark_returns = download_returns(
+    [BENCHMARK],
+    START_DATE,
+    END_DATE
+)[BENCHMARK]
+
+
+# Keep dates where all strategy stocks have returns
+data = (
+    stock_returns[TICKERS]
+    .dropna()
+    .sort_index()
+)
+
+benchmark_returns = (
+    benchmark_returns
+    .reindex(data.index)
+)
+
+
+# ============================================================
+# BACKTEST
+# ============================================================
+
+oos_start_date = pd.Timestamp(OOS_START)
+oos_position = data.index.searchsorted(oos_start_date)
+
+loop_start = max(
+    ESTIMATION_WINDOW,
+    oos_position
+)
+
+strategy_returns = pd.Series(
+    np.nan,
+    index=data.index,
+    name="Strategy",
+    dtype=float
+)
+
+weight_records = []
+previous_weights = {}
+
+
+for i in range(
+    loop_start,
+    len(data) - 1,
+    REBALANCE_EVERY
+):
+
+    # One-day implementation lag
+    investment_start = i + 1
+
+    investment_end = min(
+        investment_start + REBALANCE_EVERY,
+        len(data)
+    )
+
+    holding_index = data.index[
+        investment_start:investment_end
+    ]
+
+    training_data = data.iloc[
+        i - ESTIMATION_WINDOW:i
+    ].copy()
+
+    # Proprietary selection logic is stored privately
+    selected = generate_selection(
+        training_returns=training_data,
+        candidates=TICKERS,
+        number_selected=NUMBER_SELECTED
+    )
+
+    # Remove invalid or duplicate tickers
+    selected = list(dict.fromkeys(selected))
+
+    selected = [
+        ticker
+        for ticker in selected
+        if ticker in data.columns
+    ]
+
+    # Hold cash when no ticker qualifies
+    if not selected:
+
+        strategy_returns.iloc[
+            investment_start:investment_end
+        ] = 0.0
+
+        weight_records.append({
+            "Date": data.index[i],
+            "Investment_Start": data.index[investment_start],
+            "Selected": [],
+            "Weights": {}
+        })
+
+        previous_weights = {}
+        continue
+
+    weights = {
+        ticker: 1 / len(selected)
+        for ticker in selected
+    }
+
+    portfolio_returns = (
+        data.loc[holding_index, selected]
+        .mul(pd.Series(weights), axis=1)
+        .sum(axis=1)
+    )
+
+    # Approximate one-way portfolio turnover
+    all_names = set(previous_weights) | set(weights)
+
+    turnover = 0.5 * sum(
+        abs(
+            weights.get(ticker, 0.0)
+            - previous_weights.get(ticker, 0.0)
+        )
+        for ticker in all_names
+    )
+
+    transaction_cost = (
+        turnover
+        * TRANSACTION_COST_BPS
+        / 10_000
+    )
+
+    if not portfolio_returns.empty:
+        portfolio_returns.iloc[0] -= transaction_cost
+
+    strategy_returns.iloc[
+        investment_start:investment_end
+    ] = portfolio_returns.to_numpy()
+
+    weight_records.append({
+        "Date": data.index[i],
+        "Investment_Start": data.index[investment_start],
+        "Selected": selected,
+        "Weights": weights
+    })
+
+    previous_weights = weights.copy()
+
+
+# ============================================================
+# ALIGN OUT-OF-SAMPLE RESULTS
+# ============================================================
+
+strategy_returns = (
+    strategy_returns
+    .loc[oos_start_date:]
+    .dropna()
+)
+
+benchmark_returns = (
+    benchmark_returns
+    .reindex(strategy_returns.index)
+    .dropna()
+)
+
+common_index = strategy_returns.index.intersection(
+    benchmark_returns.index
+)
+
+strategy_returns = strategy_returns.loc[common_index]
+benchmark_returns = benchmark_returns.loc[common_index]
+
+if strategy_returns.empty:
+    raise ValueError(
+        "No strategy returns were generated. "
+        "Check the private selection function."
+    )
+
+
+# ============================================================
+# PORTFOLIO WEIGHTS
+# ============================================================
+
+all_weights = pd.DataFrame(
+    [record["Weights"] for record in weight_records],
+    index=[record["Date"] for record in weight_records]
+).fillna(0.0)
+
+all_weights.index.name = "Rebalance_Date"
+
+print("\nHistorical portfolio weights:")
+print(all_weights)
+
+if weight_records and weight_records[-1]["Weights"]:
+
+    latest_weights = pd.Series(
+        weight_records[-1]["Weights"]
+    )
+
+    print("\nLatest investment weights:")
+    print(latest_weights.map(lambda x: f"{x:.2%}"))
+
+else:
+    print("\nLatest position: Cash")
+
+
+# ============================================================
+# PERFORMANCE
+# ============================================================
+
+strategy_growth = (
+    1 + strategy_returns
+).cumprod()
+
+benchmark_growth = (
+    1 + benchmark_returns
+).cumprod()
+
+drawdown = (
+    strategy_growth
+    / strategy_growth.cummax()
+    - 1
+)
+
+total_return = strategy_growth.iloc[-1] - 1
+
+annual_return = (
+    strategy_growth.iloc[-1]
+    ** (TRADING_DAYS / len(strategy_returns))
+    - 1
+)
+
+annual_volatility = (
+    strategy_returns.std()
+    * np.sqrt(TRADING_DAYS)
+)
+
+sharpe = (
+    strategy_returns.mean()
+    / strategy_returns.std()
+    * np.sqrt(TRADING_DAYS)
+)
+
+max_drawdown = drawdown.min()
+
+monthly_returns = (
+    1 + strategy_returns
+).resample("ME").prod() - 1
+
+average_monthly_return = monthly_returns.mean()
+monthly_win_rate = (monthly_returns > 0).mean()
+
+monthly_var_95 = -monthly_returns.quantile(0.05)
+
+monthly_cvar_95 = -monthly_returns[
+    monthly_returns
+    <= monthly_returns.quantile(0.05)
+].mean()
+
+
+print("\nPerformance summary")
+print("-" * 40)
+print(f"Total return: {total_return:.2%}")
+print(f"Annual return: {annual_return:.2%}")
+print(f"Annual volatility: {annual_volatility:.2%}")
+print(f"Sharpe ratio: {sharpe:.2f}")
+print(f"Maximum drawdown: {max_drawdown:.2%}")
+print(f"Average monthly return: {average_monthly_return:.2%}")
+print(f"Monthly win rate: {monthly_win_rate:.2%}")
+print(f"Monthly 95% VaR: {monthly_var_95:.2%}")
+print(f"Monthly 95% CVaR: {monthly_cvar_95:.2%}")
+
+
+# ============================================================
+# GROWTH CHART
+# ============================================================
+
+plt.figure(figsize=(10, 5))
+
+plt.plot(
+    strategy_growth,
+    label="Long-Only Equity Strategy"
+)
+
+plt.plot(
+    benchmark_growth,
+    label=BENCHMARK
+)
+
+plt.title("Out-of-Sample Backtest")
+plt.ylabel("Growth of $1")
+plt.legend()
+plt.grid(alpha=0.3)
+plt.tight_layout()
+plt.show()
+
+
+# ============================================================
+# MONTHLY RETURN CHART
+# ============================================================
+
+colours = np.where(
+    monthly_returns >= 0,
+    "green",
+    "red"
+)
+
+plt.figure(figsize=(10, 5))
+
+plt.bar(
+    monthly_returns.index,
+    monthly_returns,
+    width=20,
+    color=colours
+)
+
+plt.axhline(
+    0,
+    color="black",
+    linewidth=1
+)
+
+plt.title("Monthly Strategy Returns")
+plt.ylabel("Return")
+
+plt.gca().yaxis.set_major_formatter(
+    plt.matplotlib.ticker.PercentFormatter(1)
+)
+
+plt.grid(
+    axis="y",
+    alpha=0.3
+)
+
+plt.tight_layout()
+plt.show()
